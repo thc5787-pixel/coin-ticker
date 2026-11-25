@@ -202,7 +202,9 @@ final class Ticker: NSObject {
     private var cryptoInvalid = false
     /// 现货已停牌：24hr 行情仍返回最后成交价，但不应作为实时价格展示。
     private var cryptoHalted = false
-    /// 上次确认现货交易状态的 symbol 与时间（停牌检查不必每 30 秒都做）。
+    /// 已确认停牌的现货交易对，直到明确恢复交易才移除。
+    private var haltedSpotSymbols: Set<String> = []
+    /// 上次确认现货正在交易的 symbol 与时间。
     private var spotStatusChecked: (symbol: String, date: Date)?
     private static let spotStatusTTL: TimeInterval = 300
     private var lastUpdated: Date?
@@ -421,33 +423,32 @@ final class Ticker: NSObject {
             fetchSpotTicker(coin: coin, symbol: symbol, generation: generation)
             return
         }
-        let path = "/api/v3/exchangeInfo?symbol=\(coin.urlSymbol)"
-        tryHosts(Self.binanceHosts, path: path, index: 0, generation: generation) { [weak self] result in
+        validateSpot(coin) { [weak self] result in
             guard let self else { return }
             guard self.isCurrentFetch(generation, symbol: symbol, market: coin.market) else {
                 self.finishFetch(generation)
                 return
             }
             switch result {
-            case .ok(let dict):
-                switch SpotValidation.classify(status: 200, symbol: symbol, response: dict) {
-                case .notTrading?:
-                    // 停牌状态不缓存：恢复交易后下一轮刷新即可重新显示价格。
-                    self.spotStatusChecked = nil
-                    self.showHalted()
-                    self.finishFetch(generation)
-                    return
-                case .valid?:
-                    self.spotStatusChecked = (symbol, Date())
-                default:
-                    break
-                }
-            case .invalidSymbol:
+            case .notTrading:
+                self.spotStatusChecked = nil
+                self.haltedSpotSymbols.insert(symbol)
+                self.showHalted()
+                self.finishFetch(generation)
+                return
+            case .valid:
+                self.haltedSpotSymbols.remove(symbol)
+                self.spotStatusChecked = (symbol, Date())
+            case .invalid:
                 self.showInvalid()
                 self.finishFetch(generation)
                 return
-            case .failed:
-                break  // 状态未知时不阻塞行情，交给 ticker 请求与 CoinGecko 回退处理
+            case .network:
+                if self.haltedSpotSymbols.contains(symbol) {
+                    self.showHalted()
+                    self.finishFetch(generation)
+                    return
+                }
             }
             self.fetchSpotTicker(coin: coin, symbol: symbol, generation: generation)
         }
@@ -808,13 +809,19 @@ final class Ticker: NSObject {
         let symbol = coin.binanceSymbol
         var race = ValidationRace(hostCount: Self.binanceHosts.count)
         var tasks: [URLSessionDataTask] = []
+        let timeout: TimeInterval = 5
+        func resolve(_ result: MarketValidation?) {
+            guard let resolved = race.record(result) else { return }
+            tasks.forEach { $0.cancel() }
+            tasks.removeAll()
+            completion(resolved)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            resolve(.network)
+        }
         for host in Self.binanceHosts {
-            let task = requestHTTP(host + path, timeout: 5) { status, dict in
-                let result = SpotValidation.classify(status: status, symbol: symbol, response: dict)
-                if let resolved = race.record(result) {
-                    tasks.forEach { $0.cancel() }  // 已有结论，取消其余域名的请求
-                    completion(resolved)
-                }
+            let task = requestHTTP(host + path, timeout: timeout) { status, dict in
+                resolve(SpotValidation.classify(status: status, symbol: symbol, response: dict))
             }
             if let task { tasks.append(task) }
         }

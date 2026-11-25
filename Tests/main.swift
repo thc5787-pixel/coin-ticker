@@ -401,6 +401,9 @@ expect(allFailed.record(nil) == nil, "race waits after the first inconclusive ho
 expect(allFailed.record(nil) == .network, "race returns network after every host fails")
 var invalidWins = ValidationRace(hostCount: 5)
 expect(invalidWins.record(.invalid) == .invalid, "race finishes immediately on an invalid symbol")
+var timedOut = ValidationRace(hostCount: 5)
+expect(timedOut.record(.network) == .network, "deadline resolves while hosts are still pending")
+expect(timedOut.record(.valid) == nil, "late trading status cannot resolve a timed-out race again")
 
 if failures > 0 {
     print("\(failures) test(s) failed")
