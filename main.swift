@@ -202,11 +202,7 @@ final class Ticker: NSObject {
     private var cryptoInvalid = false
     /// 现货已停牌：24hr 行情仍返回最后成交价，但不应作为实时价格展示。
     private var cryptoHalted = false
-    /// 已确认停牌的现货交易对，直到明确恢复交易才移除。
-    private var haltedSpotSymbols: Set<String> = []
-    /// 上次确认现货正在交易的 symbol 与时间。
-    private var spotStatusChecked: (symbol: String, date: Date)?
-    private static let spotStatusTTL: TimeInterval = 300
+    private var spotStatus = SpotStatusCache()
     private var lastUpdated: Date?
     private var stockEquitySymbols: Set<String>?
     private var stockEquitySymbolsDate: Date?
@@ -418,8 +414,7 @@ final class Ticker: NSObject {
 
     /// 先按需确认现货仍在交易，再拉取 24hr 行情。
     private func fetchSpot(coin: Coin, symbol: String, generation: UInt64) {
-        if let checked = spotStatusChecked, checked.symbol == symbol,
-           Date().timeIntervalSince(checked.date) < Self.spotStatusTTL {
+        if spotStatus.status(for: symbol) == .valid {
             fetchSpotTicker(coin: coin, symbol: symbol, generation: generation)
             return
         }
@@ -429,32 +424,26 @@ final class Ticker: NSObject {
                 self.finishFetch(generation)
                 return
             }
-            switch result {
-            case .notTrading:
-                self.spotStatusChecked = nil
-                self.haltedSpotSymbols.insert(symbol)
-                self.showHalted()
+            if self.canDisplaySpotQuote(result) {
+                self.fetchSpotTicker(coin: coin, symbol: symbol, generation: generation)
+            } else {
                 self.finishFetch(generation)
-                return
-            case .valid:
-                self.haltedSpotSymbols.remove(symbol)
-                self.spotStatusChecked = (symbol, Date())
-            case .invalid:
-                self.showInvalid()
-                self.finishFetch(generation)
-                return
-            case .network:
-                if self.haltedSpotSymbols.contains(symbol) {
-                    self.showHalted()
-                    self.finishFetch(generation)
-                    return
-                }
             }
-            self.fetchSpotTicker(coin: coin, symbol: symbol, generation: generation)
         }
     }
 
+    private func canDisplaySpotQuote(_ status: MarketValidation) -> Bool {
+        switch status {
+        case .valid: return true
+        case .notTrading: showHalted()
+        case .invalid: showInvalid()
+        case .network: showOffline()
+        }
+        return false
+    }
+
     private func fetchSpotTicker(coin: Coin, symbol: String, generation: UInt64) {
+        let check = spotStatus.beginCheck()
         let path = "/api/v3/ticker/24hr?symbol=\(coin.urlSymbol)"
         tryHosts(Self.binanceHosts, path: path, index: 0, generation: generation) { [weak self] result in
             guard let self else { return }
@@ -462,21 +451,20 @@ final class Ticker: NSObject {
                 self.finishFetch(generation)
                 return
             }
-            switch result {
-            case .invalidSymbol:
-                // 代码已下架或不存在：明确提示，不回退 CoinGecko 显示其他来源的价格。
-                self.showInvalid()
+            if case .invalidSymbol = result {
+                let status = self.spotStatus.record(.invalid, for: symbol, check: check)
+                if self.canDisplaySpotQuote(status) { self.showOffline() }
                 self.finishFetch(generation)
-            case .ok(let dict):
-                if let quote = SpotQuote.parse(symbol: symbol, response: dict) {
-                    self.update(price: quote.price, change: quote.changePercent)
-                    self.finishFetch(generation)
-                } else {
-                    self.fetchFallback(for: coin, generation: generation) { [weak self] in
-                        self?.finishFetch(generation)
-                    }
-                }
-            case .failed:
+                return
+            }
+            guard self.canDisplaySpotQuote(self.spotStatus.status(for: symbol)) else {
+                self.finishFetch(generation)
+                return
+            }
+            if case .ok(let dict) = result, let quote = SpotQuote.parse(symbol: symbol, response: dict) {
+                self.update(price: quote.price, change: quote.changePercent)
+                self.finishFetch(generation)
+            } else {
                 self.fetchFallback(for: coin, generation: generation) { [weak self] in
                     self?.finishFetch(generation)
                 }
@@ -527,30 +515,21 @@ final class Ticker: NSObject {
     private func fetchFallback(for coin: Coin, generation: UInt64, completion: @escaping () -> Void) {
         let symbol = coin.binanceSymbol
         guard let id = coin.coingeckoId else {
-            DispatchQueue.main.async { [weak self] in
-                defer { completion() }
-                guard let self, self.isCurrentFetch(generation, symbol: symbol, market: coin.market) else { return }
-                self.showOffline()
-            }
+            showOffline()
+            completion()
             return
         }
         request("https://api.coingecko.com/api/v3/simple/price?ids=\(id)&vs_currencies=usd&include_24hr_change=true") { [weak self] dict in
-            guard let self else { return }
+            defer { completion() }
+            guard let self, self.isCurrentFetch(generation, symbol: symbol, market: coin.market),
+                  self.canDisplaySpotQuote(self.spotStatus.status(for: symbol)) else { return }
             guard let e = dict[id] as? [String: Any],
                   let price = e["usd"] as? Double,
                   let change = e["usd_24h_change"] as? Double else {
-                DispatchQueue.main.async {
-                    defer { completion() }
-                    guard self.isCurrentFetch(generation, symbol: symbol, market: coin.market) else { return }
-                    self.showOffline()
-                }
+                self.showOffline()
                 return
             }
-            DispatchQueue.main.async {
-                defer { completion() }
-                guard self.isCurrentFetch(generation, symbol: symbol, market: coin.market) else { return }
-                self.update(price: price, change: change)
-            }
+            self.update(price: price, change: change)
         }
     }
 
@@ -802,28 +781,22 @@ final class Ticker: NSObject {
         }
     }
 
-    /// 并行探测所有现货域名：5 秒超时，第一个有结论的结果胜出。
-    /// 避免主域名被阻断时逐个等待 8 秒（最坏 40 秒）。
     private func validateSpot(_ coin: Coin, completion: @escaping (MarketValidation) -> Void) {
         let path = "/api/v3/exchangeInfo?symbol=\(coin.urlSymbol)"
         let symbol = coin.binanceSymbol
-        var race = ValidationRace(hostCount: Self.binanceHosts.count)
-        var tasks: [URLSessionDataTask] = []
-        let timeout: TimeInterval = 5
-        func resolve(_ result: MarketValidation?) {
-            guard let resolved = race.record(result) else { return }
-            tasks.forEach { $0.cancel() }
-            tasks.removeAll()
-            completion(resolved)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
-            resolve(.network)
-        }
-        for host in Self.binanceHosts {
-            let task = requestHTTP(host + path, timeout: timeout) { status, dict in
-                resolve(SpotValidation.classify(status: status, symbol: symbol, response: dict))
+        let check = spotStatus.beginCheck()
+        SpotValidation.probe(hosts: Self.binanceHosts, request: { host, timeout, reply in
+            let task = self.requestHTTP(host + path, timeout: timeout) { status, dict in
+                reply(SpotValidation.classify(status: status, symbol: symbol, response: dict))
             }
-            if let task { tasks.append(task) }
+            return { task?.cancel() }
+        }) { result in
+            let status = self.spotStatus.record(result, for: symbol, check: check)
+            if self.currentCoin.market == .spot, self.currentCoin.binanceSymbol == symbol,
+               self.cryptoQuote != nil {
+                _ = self.canDisplaySpotQuote(status)
+            }
+            completion(status)
         }
     }
 

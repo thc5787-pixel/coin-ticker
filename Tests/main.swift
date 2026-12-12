@@ -124,6 +124,11 @@ expect(SpotValidation.classify(status: 200, symbol: "MDTUSDT", response: trading
 expect(SpotValidation.classify(status: 200, symbol: "MDTUSDT", response: [
     "symbols": [[ "symbol": "MDTUSDT", "status": "BREAK" ]]
 ]) == .notTrading, "classifies a BREAK spot symbol as notTrading")
+for entry: [String: Any] in [["symbol": "MDTUSDT"], ["symbol": "MDTUSDT", "status": 42],
+                             ["symbol": "MDTUSDT", "status": " "]] {
+    expect(SpotValidation.classify(status: 200, symbol: "MDTUSDT", response: ["symbols": [entry]]) == nil,
+           "leaves malformed trading status for another host")
+}
 expect(SpotValidation.classify(status: 400, symbol: "NOPEUSDT", response: ["code": -1121]) == .invalid,
        "classifies a -1121 response as invalid")
 expect(SpotValidation.classify(status: 403, symbol: "MDTUSDT", response: [:]) == nil,
@@ -390,20 +395,98 @@ expect(LanguageResolver.resolve(selected: "system", preferredLanguages: ["fr-FR"
 expect(LanguageResolver.resolve(selected: "de", preferredLanguages: ["en-US"]) == "en",
        "ignores an unsupported stored language")
 
+// MARK: - Shared spot status
+
+var spotStatus = SpotStatusCache()
+let checkTime = ContinuousClock.now
+let olderCheck = spotStatus.beginCheck()
+let newerCheck = spotStatus.beginCheck()
+expect(spotStatus.record(.network, for: "ETHUSDT", check: olderCheck, now: checkTime) == .network,
+       "a first-time timeout cannot authorize a spot quote")
+_ = spotStatus.record(.notTrading, for: "ETHUSDT", check: olderCheck, now: checkTime)
+expect(spotStatus.record(.valid, for: "ETHUSDT", check: newerCheck, now: checkTime) == .valid,
+       "a resumed spot pair is immediately available to refresh")
+expect(spotStatus.record(.notTrading, for: "ETHUSDT", check: olderCheck, now: checkTime) == .valid,
+       "an older refresh cannot override a newer selection result")
+expect(spotStatus.status(for: "ETHUSDT", now: checkTime.advanced(by: .seconds(299))) == .valid,
+       "trading confirmation permits quotes during its five-minute lifetime")
+expect(spotStatus.record(.network, for: "ETHUSDT", check: newerCheck, now: checkTime.advanced(by: .seconds(300))) == .network,
+       "a timeout after five elapsed minutes cannot renew a trading confirmation")
+_ = spotStatus.record(.notTrading, for: "BTCUSDT", check: olderCheck, now: checkTime)
+_ = spotStatus.record(.invalid, for: "BTCUSDT", check: newerCheck, now: checkTime)
+expect(spotStatus.record(.network, for: "BTCUSDT", check: newerCheck, now: checkTime) == .invalid,
+       "a timeout after delisting preserves invalid status over the previous halt")
+expect(spotStatus.status(for: "ETHUSDT", now: checkTime) == .valid,
+       "a different symbol's delisting does not change the selected pair")
+
 // MARK: - Host probing
 
-var race = ValidationRace(hostCount: 3)
-expect(race.record(nil) == nil, "race waits while hosts remain")
-expect(race.record(.valid) == .valid, "race finishes on the first conclusive result")
-expect(race.record(.invalid) == nil, "race ignores results after finishing")
-var allFailed = ValidationRace(hostCount: 2)
-expect(allFailed.record(nil) == nil, "race waits after the first inconclusive host")
-expect(allFailed.record(nil) == .network, "race returns network after every host fails")
-var invalidWins = ValidationRace(hostCount: 5)
-expect(invalidWins.record(.invalid) == .invalid, "race finishes immediately on an invalid symbol")
-var timedOut = ValidationRace(hostCount: 5)
-expect(timedOut.record(.network) == .network, "deadline resolves while hosts are still pending")
-expect(timedOut.record(.valid) == nil, "late trading status cannot resolve a timed-out race again")
+final class ProbeScenario {
+    var replies: [String: (MarketValidation?) -> Void] = [:]
+    var cancelled: Set<String> = []
+    var results: [MarketValidation] = []
+    private var time: TimeInterval = 0
+    private var timers: [(due: TimeInterval, run: () -> Void)] = []
+
+    init() {
+        SpotValidation.probe(hosts: ["primary", "mirror1", "mirror2"], schedule: { delay, run in
+            self.timers.append((self.time + delay, run))
+        }, request: { host, _, reply in
+            self.replies[host] = reply
+            return { self.cancelled.insert(host) }
+        }, completion: { self.results.append($0) })
+    }
+
+    func advance(to end: TimeInterval) {
+        timers.sort { $0.due < $1.due }
+        while let next = timers.first, next.due <= end {
+            timers.removeFirst()
+            time = next.due
+            next.run()
+        }
+        time = end
+    }
+}
+
+let conflict = ProbeScenario()
+conflict.advance(to: 0.1)
+conflict.replies["mirror1"]?(.valid)
+conflict.replies["mirror2"]?(nil)
+conflict.advance(to: 0.2)
+conflict.replies["primary"]?(.notTrading)
+expect(conflict.results == [.notTrading], "primary halt wins over an earlier mirror quote permission")
+
+let grace = ProbeScenario()
+grace.replies["mirror2"]?(.valid)
+expect(grace.results.isEmpty, "a conclusive mirror waits for the primary")
+grace.advance(to: 1)
+expect(grace.results == [.valid], "the mirror supplies a result when the primary grace period ends")
+
+let failedPrimary = ProbeScenario()
+failedPrimary.replies["primary"]?(nil)
+failedPrimary.replies["mirror1"]?(nil)
+expect(failedPrimary.results.isEmpty, "one failed mirror leaves other mirrors eligible")
+failedPrimary.replies["mirror2"]?(.invalid)
+expect(failedPrimary.results == [.invalid], "primary failure releases a conclusive mirror immediately")
+
+let allFailed = ProbeScenario()
+for reply in allFailed.replies.values { reply(nil) }
+expect(allFailed.results == [.network], "all inconclusive replies finish without waiting for the deadline")
+
+let timeout = ProbeScenario()
+timeout.advance(to: 4.99)
+expect(timeout.results.isEmpty, "pending requests have the full validation budget")
+timeout.advance(to: 5)
+expect(timeout.results == [.network] && timeout.cancelled == ["primary", "mirror1", "mirror2"],
+       "the scheduled five-second deadline cancels outstanding requests and reports unavailable")
+timeout.replies["primary"]?(.valid)
+expect(timeout.results == [.network], "a late response cannot complete the probe again")
+
+let lateMirror = ProbeScenario()
+lateMirror.advance(to: 4.9)
+lateMirror.replies["mirror1"]?(.notTrading)
+lateMirror.advance(to: 5)
+expect(lateMirror.results == [.notTrading], "deadline uses a pending mirror result even within its grace period")
 
 if failures > 0 {
     print("\(failures) test(s) failed")

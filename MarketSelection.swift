@@ -102,17 +102,90 @@ enum BinanceResponse {
 /// 解析 Binance 现货 `exchangeInfo?symbol=` 的响应。
 /// 返回 nil 表示该响应不能下结论，应继续等待/尝试其他域名。
 enum SpotValidation {
+    /// Request callbacks and timers are delivered on the same serial queue.
+    static func probe(hosts: [String],
+                      schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, action in
+                          DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                      },
+                      request: (String, TimeInterval, @escaping (MarketValidation?) -> Void) -> () -> Void,
+                      completion: @escaping (MarketValidation) -> Void) {
+        let timeout: TimeInterval = 5
+        var race = PreferredHostRace<MarketValidation>()
+        var mirrorsRemaining = hosts.count - 1
+        var cancellations: [() -> Void] = []
+        func deliver(_ outcome: PreferredHostRace<MarketValidation>.Outcome) {
+            guard case .done(let result) = outcome else { return }
+            cancellations.forEach { $0() }
+            cancellations.removeAll()
+            completion(result ?? .network)
+        }
+        schedule(timeout) { deliver(race.deadlineExpired()) }
+        for (index, host) in hosts.enumerated() {
+            guard !race.finished else { break }
+            let cancel = request(host, timeout) { result in
+                guard !race.finished else { return }
+                if index == 0 {
+                    deliver(race.record(result, from: .primary))
+                    return
+                }
+                // Treat the mirrors as one fallback: first conclusion or all inconclusive.
+                guard mirrorsRemaining > 0 else { return }
+                mirrorsRemaining -= 1
+                guard result != nil || mirrorsRemaining == 0 else { return }
+                mirrorsRemaining = 0
+                deliver(race.record(result, from: .fallback))
+                if result != nil, !race.finished {
+                    schedule(1) { deliver(race.graceExpired()) }
+                }
+            }
+            if race.finished { cancel() } else { cancellations.append(cancel) }
+        }
+    }
+
     static func classify(status: Int?, symbol: String,
                          response: [String: Any]) -> MarketValidation? {
         if status == 200,
            let symbols = response["symbols"] as? [[String: Any]],
-           let entry = symbols.first(where: { $0["symbol"] as? String == symbol }) {
-            return entry["status"] as? String == "TRADING" ? .valid : .notTrading
+           let entry = symbols.first(where: { $0["symbol"] as? String == symbol }),
+           let state = entry["status"] as? String,
+           !state.isEmpty, state == state.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return state == "TRADING" ? .valid : .notTrading
         }
         if BinanceResponse.isDefinitiveRejection(status: status, response: response) {
             return .invalid
         }
         return nil
+    }
+}
+
+/// The latest conclusive check per symbol. Only trading confirmations authorize quotes.
+struct SpotStatusCache {
+    private struct Entry {
+        let check: UInt64
+        let result: MarketValidation
+        let checkedAt: ContinuousClock.Instant
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var sequence: UInt64 = 0
+
+    mutating func beginCheck() -> UInt64 {
+        sequence += 1
+        return sequence
+    }
+
+    func status(for symbol: String, now: ContinuousClock.Instant = .now) -> MarketValidation {
+        guard let entry = entries[symbol] else { return .network }
+        if entry.result == .valid, now >= entry.checkedAt.advanced(by: .seconds(300)) { return .network }
+        return entry.result
+    }
+
+    mutating func record(_ result: MarketValidation, for symbol: String, check: UInt64,
+                         now: ContinuousClock.Instant = .now) -> MarketValidation {
+        if result != .network, check > (entries[symbol]?.check ?? 0) {
+            entries[symbol] = Entry(check: check, result: result, checkedAt: now)
+        }
+        return status(for: symbol, now: now)
     }
 }
 
@@ -161,34 +234,13 @@ struct PreferredHostRace<Result> {
         return finish(fallbackResult)
     }
 
+    mutating func deadlineExpired() -> Outcome {
+        guard !finished else { return .pending }
+        return finish(fallbackResult)
+    }
+
     private mutating func finish(_ result: Result?) -> Outcome {
         finished = true
         return .done(result)
-    }
-}
-
-/// 并发探测多个域名时的结果聚合：第一个有结论的结果胜出，
-/// 全部无法下结论时才返回 .network。
-struct ValidationRace {
-    private var remaining: Int
-    private var finished = false
-
-    init(hostCount: Int) {
-        remaining = hostCount
-    }
-
-    /// 传入 nil 表示该域名无法下结论。返回非 nil 表示可以结束等待。
-    mutating func record(_ result: MarketValidation?) -> MarketValidation? {
-        guard !finished else { return nil }
-        if let result {
-            finished = true
-            return result
-        }
-        remaining -= 1
-        guard remaining > 0 else {
-            finished = true
-            return .network
-        }
-        return nil
     }
 }
